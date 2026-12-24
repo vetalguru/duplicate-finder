@@ -10,7 +10,8 @@ class ArgumentParserAdapter:
         # Initialize the argument parser with a description
         self.parser = argparse.ArgumentParser(
             prog="duplicate-finder",
-            description="Script to find and delete duplicates of the files",
+            description="Find duplicate files, then delete them or move them"
+                        " to another folder",
             formatter_class=argparse.RawTextHelpFormatter,
         )
         self._add_arguments()
@@ -19,8 +20,9 @@ class ArgumentParserAdapter:
         self.parser.add_argument(
             "folder_path",
             type=str,
-            help="Mandatory parameter: "
-                 "path to folder for searching duplicates.",
+            nargs="?",
+            help="Path to folder for searching duplicates."
+                 " Mandatory unless --undo is used.",
         )
 
         # Optional mutually exclusive flags for sorting strategy
@@ -51,10 +53,12 @@ class ArgumentParserAdapter:
                 "Optional: list of exclude patterns (supports wildcards).\n"
                 "Use Unix-style glob syntax:\n"
                 "  *.log          - exclude all .log files\n"
-                "  temp/*         - exclude files in any 'temp' subdirectory\n"
+                "  temp/*         - exclude everything inside any 'temp'"
+                " folder\n"
                 "  **/.git/**     - exclude everything inside .git folders"
                 " (recursive)\n"
-                "Patterns are matched against full POSIX-style paths."
+                "Patterns are matched against full POSIX-style paths\n"
+                "and at any depth inside the scanned folder."
             ),
         )
         self.parser.add_argument(
@@ -66,35 +70,57 @@ class ArgumentParserAdapter:
                 "Optional: list of include patterns (supports wildcards).\n"
                 "Use Unix-style glob syntax:\n"
                 "  *.log          - include just .log files\n"
-                "  temp/*         - include files in any 'temp' subdirectory\n"
-                "  **/.git/**     - include everything inside .git\n"
-                " folders (recursive)\n"
-                "Patterns are matched against full POSIX-style paths."
+                "  temp/*         - include everything inside any 'temp'"
+                " folder\n"
+                "  **/.git/**     - include everything inside .git folders"
+                " (recursive)\n"
+                "Patterns are matched against full POSIX-style paths\n"
+                "and at any depth inside the scanned folder."
             ),
         )
-        self.parser.add_argument(
+        # Optional mutually exclusive ways to handle duplicates
+        action_group = self.parser.add_mutually_exclusive_group()
+        action_group.add_argument(
             "--delete", "-d",
             action="store_true",
             help="Optional: delete duplicate files (keep first file in group)",
         )
+        # No short option: -M would be too easy to confuse with -m
+        action_group.add_argument(
+            "--move-to",
+            type=str,
+            metavar="FOLDER",
+            help="Optional: move duplicate files to this folder instead of"
+            " deleting them\n(keep first file in group). Relative paths are"
+            " preserved, existing files\nare never overwritten, and a journal"
+            " for --undo is saved in the folder",
+        )
+        action_group.add_argument(
+            "--undo",
+            type=str,
+            metavar="JOURNAL",
+            help="Put the files moved by --move-to back, using the journal"
+            " from that folder.\nCan be combined only with --dry-run",
+        )
         self.parser.add_argument(
             "--delete-report", "-r",
             type=str,
-            help="Optional: path to report file where deleted"
+            help="Optional: path to report file where deleted or moved"
             " file paths will be saved",
         )
         self.parser.add_argument(
             "--dry-run", "-n",
             action="store_true",
-            help="Optional: No action. Show a list of files to be deleted"
-            " without actually deleting them",
+            help="Optional: No action. Show a list of files to be deleted,"
+            " moved or restored\nwithout touching them",
         )
         self.parser.add_argument(
             "--interactive", "-t",
             action="store_true",
             help=(
                 "Optional: interactive mode (talk),"
-                " select files to delete group by group"
+                " choose the file to keep group by group.\n"
+                "The others are deleted, or moved if --move-to is given"
             ),
         )
 
@@ -124,10 +150,17 @@ class ArgumentParserAdapter:
         self.parser.add_argument(
             "--verify-content", "-v",
             action="store_true",
-            help="Optional: Compare files byte by byte to verify"
-            " they are identical (default is to compare file sizes only)",
+            help="Optional: Compare files byte by byte in addition to"
+            " their sizes and SHA-256\nhashes. Files are always compared"
+            " this way right before deleting or moving",
         )
 
     def parse(self) -> argparse.Namespace:
         # Parse and return the command-line arguments
-        return self.parser.parse_args()
+        args = self.parser.parse_args()
+        if args.undo is None and args.folder_path is None:
+            self.parser.error("folder_path is required")
+        if args.undo is not None and (args.folder_path is not None
+                                      or args.interactive):
+            self.parser.error("--undo can be combined only with --dry-run")
+        return args

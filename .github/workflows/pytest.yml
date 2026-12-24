@@ -6,9 +6,13 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
-  test:
+  lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
     - name: Checkout repository
@@ -17,13 +21,10 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
-        python-version: "3.11"
+        python-version: "3.13"
 
     - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install .[dev]
-        pip install pytest pytest-cov flake8 build mypy isort
+      run: python -m pip install -r requirements-dev.txt
 
     - name: Run flake8 linter
       run: flake8 duplicate_finder tests
@@ -34,14 +35,63 @@ jobs:
     - name: Run isort check
       run: isort --check-only --diff .
 
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        include:
+        # macos-latest (arm64) can wait for a free runner until it is cancelled
+        - os: macos-15-intel
+          python-version: "3.13"
+        - os: windows-latest
+          python-version: "3.13"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python-version }}
+
+    - name: Install dependencies
+      run: python -m pip install -r requirements-dev.txt
+
+    - name: Run tests
+      run: pytest
+
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.13"
+
+    - name: Install dependencies
+      run: python -m pip install -r requirements-dev.txt
+
+    # Every line and branch has to be covered
     - name: Run tests with coverage
       run: |
-        pytest --cov=duplicate_finder \
+        pytest --cov \
                --cov-report=term \
                --cov-report=html \
-               --cov-report=xml
+               --cov-report=xml \
+               --cov-fail-under=100
 
     - name: Upload coverage.xml report
+      if: ${{ !cancelled() }}
       uses: actions/upload-artifact@v4
       with:
         name: coverage-report-xml
@@ -49,14 +99,34 @@ jobs:
         if-no-files-found: warn
 
     - name: Upload coverage HTML report
+      if: ${{ !cancelled() }}
       uses: actions/upload-artifact@v4
       with:
         name: coverage-report-html
         path: htmlcov/
         if-no-files-found: warn
-        include-hidden-files: false
-        compression-level: 6
-        overwrite: false
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.13"
 
     - name: Build distribution package
-      run: python -m build
+      run: |
+        python -m pip install build
+        python -m build
+
+    - name: Check that the installed package works
+      run: |
+        python -m venv /tmp/venv
+        /tmp/venv/bin/pip install dist/*.whl
+        cd /tmp
+        /tmp/venv/bin/find-dupes --help

@@ -3,7 +3,6 @@
 # See LICENSE file in the project root for full license text.
 
 import os
-import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
@@ -34,7 +33,7 @@ class DuplicateFinderConfig:
     # If include_patterns is specified, only files matching these
     # patterns will be considered.
     # If both exclude_patterns and include_patterns are specified,
-    # include_patterns will take precedence.
+    # files matching exclude_patterns are left out of the included ones.
     include_patterns: Optional[List[str]] = None
 
     # The maximum file size to consider for duplicates.
@@ -73,11 +72,12 @@ class DuplicateFinderConfig:
     sort_by_file_size: bool = False
 
     # The number of threads to use for parallel processing.
-    # If None, the default number of threads will be used.
+    # If 0, the default number of threads will be used.
     threads_count: int = 0
 
     # Flag to byte-by-byte verify the content of files.
-    # If True, files will be verified by comparing their content.
+    # If True, files with equal SHA-256 hashes are also compared by content.
+    # Deleting and moving compare the files anyway.
     verify_content: bool = False
 
     # Delete duplicate files (keep first file in group)
@@ -88,23 +88,25 @@ class DuplicateFinderConfig:
     # so use with caution.
     delete_duplicates: bool = False
 
-    # Path to a report file where deleted file paths will be saved.
+    # Move duplicate files to this folder instead of deleting them.
+    # Relative paths are preserved, and a journal of moves is saved there.
+    # If None, files will not be moved.
+    # This is mutually exclusive with delete_duplicates.
+    move_to_folder: Optional[str] = None
+
+    # Path to a report file where deleted or moved file paths will be saved.
     # If None, no report will be generated.
     delete_report_file_path: Optional[str] = None
 
     # Flag to enable interactive mode.
-    # If True, the user will be prompted for confirmation before deleting files.
-    # If False, files will be deleted without confirmation.
-    # This is useful for manual review of duplicates before deletion.
-    # Note: This is only applicable if delete_duplicates is True.
+    # If True, the user chooses the file to keep in each group, and the
+    # other files of the group are deleted, or moved to move_to_folder.
+    # It works without delete_duplicates.
     interactive_mode: bool = False
 
     # Flag to enable dry run mode.
-    # If True, the program will show a list of files to be deleted
-    # without actually deleting them. This is useful for reviewing
-    # which files would be deleted. If False, files will be deleted
-    # as per the delete_duplicates setting.
-    # Note: This is only applicable if delete_duplicates is True.
+    # If True, the program will show a list of files to be deleted or moved
+    # without touching them, in interactive mode too.
     dry_run: bool = False
 
     def __post_init__(self) -> None:
@@ -124,6 +126,11 @@ class DuplicateFinderConfig:
         self.delete_report_file_path = self.normalize_file_path(
             self.delete_report_file_path
         )
+        self.move_to_folder = self.normalize_move_folder(
+            self.move_to_folder, self.scan_folder_path)
+        if self.move_to_folder and self.delete_duplicates:
+            raise ValueError("Duplicates can be either deleted or moved,"
+                             " not both.")
 
     # Utility functions for normalization
     @staticmethod
@@ -147,6 +154,28 @@ class DuplicateFinderConfig:
         return str(Path(file_path).resolve())
 
     @staticmethod
+    def normalize_move_folder(
+        folder_path: str | None,
+        scan_folder_path: str
+    ) -> str | None:
+        """
+        Normalize the folder for moved duplicates. It may be inside
+        the scanned folder, but not the other way around.
+        """
+        if folder_path is None:
+            return None
+        if not folder_path.strip():
+            raise ValueError("The folder for moved duplicates is empty.")
+        path = Path(folder_path).resolve()
+        if path.exists() and not path.is_dir():
+            raise ValueError(f"Provided path '{folder_path}'"
+                             f" is not a directory.")
+        if Path(scan_folder_path).is_relative_to(path):
+            raise ValueError(f"Duplicates can't be moved to '{folder_path}':"
+                             f" it contains the scanned folder.")
+        return str(path)
+
+    @staticmethod
     def normalize_pattern(patterns: list[str] | None) -> list[str] | None:
         """
         Normalize a list of patterns by stripping
@@ -164,27 +193,13 @@ class DuplicateFinderConfig:
         if size is None:
             return None
 
-        # Check if the size string has a valid number format
-        match = re.match(
-            r"^\s*(\d*\.?\d*)\s*([KMGT]?I?B)?\s*$",
-            size,
-            re.IGNORECASE)
-        if not match:
-            raise ValueError(
-                f"Invalid size format '{size}': must contain a valid number"
-            )
-
-        number, unit = match.groups()
-        if not number or number == ".":
-            raise ValueError(f"Invalid number format in size '{size}'")
-
         try:
             return str_file_size_to_int(size)
         except ValueError as e:
             raise ValueError(f"Invalid size format '{size}': {e}") from e
 
     @staticmethod
-    def normalize_threads_counter(threads: int) -> int:
+    def normalize_threads_counter(threads: int | None) -> int:
         """
         Normalize the number of threads to a reasonable value.
         """

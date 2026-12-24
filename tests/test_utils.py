@@ -76,6 +76,7 @@ def test_str_file_size_to_int_valid(size_str: str, expected: int) -> None:
     [
         "abc",
         "10XB",     # unknown unit
+        "10IB",     # binary unit without a prefix
         "1.2.3GB",  # multiple dots
         "MB",       # no number
         ".",        # just a dot
