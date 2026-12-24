@@ -42,7 +42,8 @@ jobs:
         os: [ubuntu-latest]
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
         include:
-        - os: macos-latest
+        # macos-latest (arm64) can wait for a free runner until it is cancelled
+        - os: macos-15-intel
           python-version: "3.13"
         - os: windows-latest
           python-version: "3.13"
