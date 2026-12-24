@@ -1,7 +1,7 @@
 [project]
 name = "duplicate-finder"
-version = "1.7.0"
-description = "Command-line tool to find and delete duplicate files"
+version = "1.8.0"
+description = "Command-line tool to find, delete or move duplicate files"
 authors = [
     { name = "Vitalii Shkibtan", email = "vetalguru@gmail.com"}]
 license = "MIT"
@@ -14,20 +14,23 @@ classifiers = [
   "Topic :: Utilities",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
-  "Programming Language :: Python :: 3.12"
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14"
 ]
 
 [project.scripts]
 find-dupes = "duplicate_finder.__main__:main"
 
 [build-system]
-requires = ["setuptools"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project.urls]
 Homepage = "https://github.com/vetalguru/duplicate-finder"
 Source = "https://github.com/vetalguru/duplicate-finder"
 Issues = "https://github.com/vetalguru/duplicate-finder/issues"
+Changelog = "https://github.com/vetalguru/duplicate-finder/blob/main/CHANGELOG.md"
 
 [tool.pytest.ini_options]
 minversion = "7.4"
@@ -38,6 +41,14 @@ testpaths = [
 
 python_files = "test_*.py"
 
+[tool.coverage.run]
+source = ["duplicate_finder"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+exclude_also = ['if __name__ == "__main__":']
+
 [tool.setuptools.packages.find]
 include = ["duplicate_finder"]
 exclude = ["assets"]
@@ -47,5 +58,7 @@ dev = [
   "pytest",
   "pytest-cov",
   "flake8",
+  "mypy",
+  "isort",
   "build"
 ]

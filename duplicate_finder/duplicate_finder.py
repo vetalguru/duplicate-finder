@@ -2,21 +2,29 @@
 # Licensed under the MIT License.
 # See LICENSE file in the project root for full license text.
 
+import contextlib
 import fnmatch
+import os
+import stat
 import sys
 from collections import defaultdict
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from threading import Lock
 
 from duplicate_finder import utils
 from duplicate_finder.duplicate_finder_config import DuplicateFinderConfig
+from duplicate_finder.duplicate_remover import DuplicateRemover
+from duplicate_finder.move_journal import JOURNAL_PREFIX
 
 
 class DuplicateFinder:
     def __init__(self) -> None:
         # Internal state for storing results
         self.duplicates: list[list[str]] = []
+        # Number of files that could not be deleted or moved
+        self.failed_count = 0
 
     def run(
         self,
@@ -34,7 +42,8 @@ class DuplicateFinder:
             include_patterns=self.cfg.include_patterns,
             exclude_patterns=self.cfg.exclude_patterns,
             min_size=self.cfg.min_file_size,
-            max_size=self.cfg.max_file_size)
+            max_size=self.cfg.max_file_size,
+            skip_folder=self.cfg.move_to_folder)
         if not files_by_size:
             print("No files found or all files are excluded.")
             return self.duplicates
@@ -82,28 +91,14 @@ class DuplicateFinder:
             self._save_report_to_file(
                 self.duplicates, self.cfg.output_file_path)
 
-        # Stage 4: Handle deletion if requested
-        # Handle interactive or automatic deletion
+        # Stage 4: Delete or move duplicates if requested
         if self.cfg.interactive_mode:
-            self._delete_duplicates_interactive(
-                duplicates=self.duplicates,
-                report_path=self.cfg.delete_report_file_path)
-        elif self.cfg.delete_duplicates:
-            confirm = "y"
-            if not self.cfg.dry_run:
-                confirm = (
-                    input(
-                        "\nAre you sure you want to"
-                        " delete duplicate files? (y/[n]): "
-                    )
-                    .strip()
-                    .lower()
-                )
-            if confirm == "y":
-                self._delete_duplicates(
-                    self.duplicates,
-                    dry_run=self.cfg.dry_run,
-                    report_path=self.cfg.delete_report_file_path)
+            self._remove_duplicates(self._select_interactively)
+        elif self.cfg.delete_duplicates or self.cfg.move_to_folder:
+            if self.cfg.dry_run or self._confirm():
+                self._remove_duplicates(self._select_all)
+            elif self.cfg.move_to_folder:
+                print("Move cancelled.")
             else:
                 print("Deletion cancelled.")
 
@@ -112,6 +107,7 @@ class DuplicateFinder:
     def _clear_results(self) -> None:
         # Clear all previous results
         self.duplicates.clear()
+        self.failed_count = 0
 
     @staticmethod
     def _get_files_list(
@@ -119,7 +115,8 @@ class DuplicateFinder:
         include_patterns: list[str] | None = None,
         exclude_patterns: list[str] | None = None,
         min_size: int | None = None,
-        max_size: int | None = None
+        max_size: int | None = None,
+        skip_folder: str | None = None
     ) -> dict[int, list[str]]:
         # Group all files by their size
         input_path = Path(folder_path).expanduser().resolve()
@@ -133,45 +130,65 @@ class DuplicateFinder:
         processed = 0
         selected = 0
 
-        for p in input_path.rglob("*"):
-            try:
-                if p.is_file() and not p.is_symlink():
-                    processed += 1
-                    print(f"\r[Size Scan] Progress [{processed}]",
-                          end="")
+        def report_error(e: OSError) -> None:
+            print(f"\nATTENTION: Skipping {e.filename} due to"
+                  f" access error: {e}")
 
-                    # Check file size
-                    size = p.stat().st_size
-                    if min_size and size < min_size:
-                        continue
-                    if max_size and size > max_size:
-                        continue
+        # Links to folders are not followed
+        for folder, subfolders, names in os.walk(input_path,
+                                                 onerror=report_error):
+            if Path(folder) != input_path and (
+                folder == skip_folder
+                or any(name.startswith(JOURNAL_PREFIX) for name in names)
+            ):
+                print(f"\nSkipping folder with moved duplicates: {folder}")
+                subfolders.clear()
+                continue
 
-                    # Check include patterns
-                    if include_patterns:
-                        if not any(
-                            fnmatch.fnmatch(p.as_posix(), pattern)
-                            for pattern in include_patterns
-                        ):
-                            continue
+            for name in names:
+                p = Path(folder, name)
+                try:
+                    info = p.lstat()
+                except OSError as e:
+                    report_error(e)
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
 
-                    # Check exclude patterns from included files
-                    if exclude_patterns:
-                        if any(
-                            fnmatch.fnmatch(p.as_posix(), pattern)
-                            for pattern in exclude_patterns
-                        ):
-                            continue
+                processed += 1
+                print(f"\r[Size Scan] Progress [{processed}]", end="")
 
-                    files[size].append(str(p))
-                    selected += 1
-            except (OSError, PermissionError) as e:
-                print(f"\nATTENTION: Skipping {p} due to access error: {e}")
+                size = info.st_size
+                if min_size is not None and size < min_size:
+                    continue
+                if max_size is not None and size > max_size:
+                    continue
+
+                path = p.as_posix()
+                if include_patterns and not DuplicateFinder._matches(
+                        path, include_patterns):
+                    continue
+                if exclude_patterns and DuplicateFinder._matches(
+                        path, exclude_patterns):
+                    continue
+
+                files[size].append(str(p))
+                selected += 1
 
         print(f"\nScanning finished. Selected {selected}"
               f" files from {processed}.")
         print(f"Found {len(files)} unique file sizes.")
         return files
+
+    @staticmethod
+    def _matches(path: str, patterns: list[str]) -> bool:
+        # 'temp/*' and 'notes.txt' match at any depth, not only
+        # as a whole path
+        return any(
+            fnmatch.fnmatch(path, pattern)
+            or fnmatch.fnmatch(path, f"*/{pattern}")
+            for pattern in patterns
+        )
 
     @staticmethod
     def _remove_single_files_from_file_list(
@@ -197,7 +214,8 @@ class DuplicateFinder:
 
     @staticmethod
     def _group_files_by_hash(files_by_size: dict[int, list[str]],
-                             max_workers: int = 8) -> dict[str, list[str]]:
+                             max_workers: int = 8
+                             ) -> dict[str, list[str]]:
         if not files_by_size:
             print("No files to hash, skipping hashing step.")
             return {}
@@ -233,7 +251,7 @@ class DuplicateFinder:
                         with lock:
                             files_by_hash[file_hash].append(path)
                 except Exception as e:
-                    print(f"\nERROR: Failed to hash" f""
+                    print(f"\nERROR: Failed to hash"
                           f" {future_to_path[future]}: {e}")
         print()
         return files_by_hash
@@ -246,13 +264,36 @@ class DuplicateFinder:
         groups = [
             sorted(group) for group
             in files.values()
-            if len(group) > 1
+            if DuplicateFinder._has_different_files(group)
         ]
+        # Hashing finishes in random order, the output should not
+        groups.sort()
         if sort_by_group:
             groups.sort(key=len, reverse=True)
         elif sort_by_size:
-            groups.sort(key=lambda g: Path(g[0]).stat().st_size, reverse=True)
+            groups.sort(key=DuplicateFinder._group_file_size, reverse=True)
         return groups
+
+    @staticmethod
+    def _has_different_files(group: list[str]) -> bool:
+        # Hard links are names of one file, removing them frees nothing
+        inodes = set()
+        for path in group:
+            try:
+                info = os.lstat(path)
+            except OSError as e:
+                print(f"ATTENTION: Skipping {path} due to access error: {e}")
+                continue
+            inodes.add((info.st_dev, info.st_ino))
+        return len(inodes) > 1
+
+    @staticmethod
+    def _group_file_size(group: list[str]) -> int:
+        # Any file can disappear after the scan, but the sizes are equal
+        for path in group:
+            with contextlib.suppress(OSError):
+                return os.lstat(path).st_size
+        return 0
 
     @staticmethod
     def _print_duplicates(duplicates: list[list[str]]) -> None:
@@ -265,7 +306,7 @@ class DuplicateFinder:
 
         print("\nDuplicate files:")
         for idx, group in enumerate(duplicates, start=1):
-            size = Path(group[0]).stat().st_size
+            size = DuplicateFinder._group_file_size(group)
             print(
                 f"\nGroup {idx}/{total_groups} ({len(group)}"
                 f" file(s), size: {utils.int_file_size_to_str(size)}):"
@@ -280,10 +321,12 @@ class DuplicateFinder:
         # Save duplicate report to a specified file
         total_groups = len(duplicates)
         try:
-            with open(output_report_path, "w", encoding="utf-8") as f:
+            # surrogateescape writes undecodable file names as they are
+            with open(output_report_path, "w", encoding="utf-8",
+                      errors="surrogateescape") as f:
                 f.write("Duplicate files:\n")
                 for idx, group in enumerate(duplicates, 1):
-                    size = Path(group[0]).stat().st_size
+                    size = DuplicateFinder._group_file_size(group)
                     f.write(
                         f"\nGroup {idx}/{total_groups} ({len(group)}"
                         f" file(s), size: {size} bytes):\n"
@@ -294,140 +337,96 @@ class DuplicateFinder:
         except Exception as e:
             print(f"\nERROR: Failed to save to file {output_report_path}: {e}")
 
-    @staticmethod
-    def _delete_duplicates(duplicates: list[list[str]],
-                           dry_run: bool = False,
-                           report_path: str | None = None
-                           ) -> None:
-        # Delete all duplicates (keeping first file
-        # in each group), optionally save report
-        print("\n[DRY RUN]" if dry_run else "\nDeleting duplicate files...")
-        deleted_count = 0
-        report_lines = []
-        total_deleted_size = 0
-        for group in duplicates:
-            for path in group[1:]:  # Keep just a first file in each group
-                try:
-                    file_size = Path(path).stat().st_size
-                except Exception as e:
-                    print(f"ERROR: Could not get size for {path}: {e}")
-                    report_lines.append(f"FAILED: {path} ({e})")
-                    continue
-
-                if dry_run:
-                    print(f"[would delete] {path}")
-                    report_lines.append(f"[would delete] {path}")
-                else:
-                    try:
-                        Path(path).unlink()
-                        print(f"Deleted: {path}")
-                        report_lines.append(f"Deleted: {path}")
-                    except Exception as e:
-                        print(f"ERROR: Failed to delete {path}: {e}")
-                        report_lines.append(f"FAILED: {path} ({e})")
-                deleted_count += 1
-                total_deleted_size += file_size
-        print(
-            f"\nTotal"
-            f" {'deleted' if not dry_run else 'possible deletions'}:"
-            f" {deleted_count}"
-        )
-
-        print(
-            f"Total"
-            f" {'freed' if not dry_run else 'possible freed'}"
-            f" ({utils.int_file_size_to_str(total_deleted_size)})"
-        )
-
-        # Write deletion report if requested
-        if report_path:
-            try:
-                with open(report_path, "w", encoding="utf-8") as f:
-                    f.write("Duplicate File Deletion"
-                            " Report\n" + "=" * 36 + "\n")
-                    f.writelines(line + "\n" for line in report_lines)
-                print(f"Report saved to: {report_path}")
-            except Exception as e:
-                print(f"ERROR: Failed to save report: {e}")
+    def _confirm(self) -> bool:
+        count = sum(len(group) - 1 for group in self.duplicates)
+        action = "delete duplicate files"
+        if self.cfg.move_to_folder:
+            action = (f"move {count} duplicate file(s)"
+                      f" to {self.cfg.move_to_folder}")
+        return (self._ask(f"\nAre you sure you want to {action}? (y/[n]): ")
+                .lower() == "y")
 
     @staticmethod
-    def _delete_duplicates_interactive(duplicates: list[list[str]],
-                                       report_path: str | None = None
-                                       ) -> None:
+    def _ask(question: str) -> str:
+        # Without an answer (closed or empty stdin) nothing is removed
+        try:
+            return input(question).strip()
+        except EOFError:
+            print()
+            return ""
+
+    def _remove_duplicates(
+        self,
+        select: Callable[[DuplicateRemover], Iterator[tuple[str, str]]]
+    ) -> None:
+        # Delete or move the selected files, always save the report
+        remover = DuplicateRemover(
+            scan_root=self.cfg.scan_folder_path,
+            move_to=self.cfg.move_to_folder,
+            dry_run=self.cfg.dry_run)
+        moving = self.cfg.move_to_folder is not None
+        if self.cfg.dry_run:
+            print("\n[DRY RUN]")
+        elif not self.cfg.interactive_mode:
+            print(f"\n{'Moving' if moving else 'Deleting'}"
+                  f" duplicate files...")
+
+        try:
+            for path, kept in select(remover):
+                remover.remove(path, kept)
+        finally:
+            self.failed_count = remover.failed_count
+            remover.print_summary()
+            if self.cfg.delete_report_file_path:
+                kind = ("Interactive" if self.cfg.interactive_mode
+                        else "Duplicate File")
+                remover.save_report(
+                    self.cfg.delete_report_file_path,
+                    f"{kind} {'Move' if moving else 'Deletion'} Report")
+
+    def _select_all(
+        self, _: DuplicateRemover
+    ) -> Iterator[tuple[str, str]]:
+        # Keep just the first file in each group
+        for group in self.duplicates:
+            for path in group[1:]:
+                yield path, group[0]
+
+    def _select_interactively(
+        self, remover: DuplicateRemover
+    ) -> Iterator[tuple[str, str]]:
         # Prompt user to choose which file to keep in each group
         print("\nInteractive duplicate cleanup started.")
-        deleted_count = 0
-        total_deleted_size = 0
-        report_lines = []
-        total_groups = len(duplicates)
-
-        for idx, group in enumerate(duplicates, start=1):
+        total_groups = len(self.duplicates)
+        for idx, group in enumerate(self.duplicates, start=1):
             print(f"\nGroup {idx}/{total_groups} ({len(group)} files):")
-            for i, path in enumerate(group):
-                print(f"  [{i + 1}] {path}")
+            for i, path in enumerate(group, start=1):
+                print(f"  [{i}] {path}")
+            kept = self._ask_file_to_keep(group)
+            if kept is None:
+                print("Skipped.")
+                remover.report_lines.append(f"Group {idx} skipped: {group}")
+                continue
+            for path in group:
+                if path != kept:
+                    yield path, kept
 
-            to_delete = []
-
-            while True:
-                choice = input(
-                    f"Select the file to KEEP [1–{len(group)}],"
-                    f" or press Enter to skip this group: "
-                ).strip()
-
-                if not choice:
-                    print("Skipped.")
-                    report_lines.append(
-                        f"Group {idx} skipped: " f" {[str(p) for p in group]}"
-                    )
-                    break
-                try:
-                    keep_index = int(choice) - 1
-                    if not (0 <= keep_index < len(group)):
-                        raise ValueError
-
-                    to_delete = group[:keep_index] + group[keep_index + 1:]
-                    break
-                except ValueError:
-                    print("Invalid input. Please enter a number from the list.")
-
-            for path in to_delete:
-                try:
-                    try:
-                        file_size = Path(path).stat().st_size
-                    except Exception as e:
-                        print(f"ERROR: Could not get size for {path}: {e}")
-                        report_lines.append(f"FAILED: {path} ({e})")
-                        continue
-
-                    Path(path).unlink()
-                    print(f"Deleted: {path}")
-
-                    report_lines.append(f"Deleted: {path}")
-                    deleted_count += 1
-                    total_deleted_size += file_size
-                except Exception as e:
-                    print(f"ERROR: Could not delete {path}: {e}")
-                    report_lines.append(f"FAILED: {path} ({e})")
-
-        print(f"\nTotal deleted interactively: {deleted_count}")
-        print(
-            f"\nTotal deleted size: "
-            f"{utils.int_file_size_to_str(total_deleted_size)}"
-        )
-
-        if report_path:
-            try:
-                with open(report_path, "w", encoding="utf-8") as f:
-                    f.write("Interactive Deletion Report\n" + "=" * 32 + "\n")
-                    f.writelines(line + "\n" for line in report_lines)
-                print(f"Report saved to: {report_path}")
-            except Exception as e:
-                print(f"ERROR: Failed to save report: {e}")
+    @staticmethod
+    def _ask_file_to_keep(group: list[str]) -> str | None:
+        while True:
+            choice = DuplicateFinder._ask(
+                f"Select the file to KEEP [1-{len(group)}],"
+                f" or press Enter to skip this group: ")
+            if not choice:
+                return None
+            if choice.isdecimal() and 1 <= int(choice) <= len(group):
+                return group[int(choice) - 1]
+            print("Invalid input. Please enter a number from the list.")
 
     @staticmethod
     def _verify_content(file_groups: dict[str, list[str]]
                         ) -> dict[str, list[str]]:
-        verified = defaultdict(list)
+        verified: dict[str, list[str]] = {}
         total_comparisons = sum(
             len(group) * (len(group) - 1) // 2
             for group in file_groups.values()
@@ -440,14 +439,16 @@ class DuplicateFinder:
         for file_hash, group in file_groups.items():
             if len(group) < 2:
                 continue
+            # Files with different content must not share a group, even if
+            # their hashes are equal, so each subgroup gets its own key
             while group:
-                ref = group.pop(0)
-                verified[file_hash].append(ref)
+                ref, *group = group
+                same = [ref]
                 remaining = []
                 for other in group:
                     try:
                         if utils.files_are_identical(ref, other):
-                            verified[file_hash].append(other)
+                            same.append(other)
                         else:
                             remaining.append(other)
                     except Exception as e:
@@ -458,6 +459,7 @@ class DuplicateFinder:
                     print(f"\r[Verification]"
                           f" Progress [{completed}/{total_comparisons}]",
                           end="")
+                verified[f"{file_hash}:{len(verified)}"] = same
                 group = remaining
         print()
         return verified
