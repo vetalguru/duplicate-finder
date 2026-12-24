@@ -58,7 +58,7 @@ class ArgumentParserAdapter:
                 "  **/.git/**     - exclude everything inside .git folders"
                 " (recursive)\n"
                 "Patterns are matched against full POSIX-style paths\n"
-                "and against their endings."
+                "and at any depth inside the scanned folder."
             ),
         )
         self.parser.add_argument(
@@ -75,7 +75,7 @@ class ArgumentParserAdapter:
                 "  **/.git/**     - include everything inside .git folders"
                 " (recursive)\n"
                 "Patterns are matched against full POSIX-style paths\n"
-                "and against their endings."
+                "and at any depth inside the scanned folder."
             ),
         )
         # Optional mutually exclusive ways to handle duplicates

@@ -4,7 +4,6 @@
 
 import contextlib
 import errno
-import itertools
 import os
 import shutil
 import stat
@@ -18,8 +17,10 @@ from duplicate_finder import utils
 def candidate_names(target: Path) -> Iterator[Path]:
     """Yield 'name.ext', then 'name (1).ext', 'name (2).ext' and so on."""
     yield target
-    for number in itertools.count(1):
+    number = 1
+    while True:
         yield target.with_name(f"{target.stem} ({number}){target.suffix}")
+        number += 1
 
 
 def reserve(target: Path) -> None:
@@ -36,11 +37,12 @@ def reserve(target: Path) -> None:
 def reserve_free_name(target: Path) -> Path:
     """Reserve the target path or the nearest free name next to it."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    for candidate in candidate_names(target):
+    names = candidate_names(target)
+    while True:
+        candidate = next(names)
         with contextlib.suppress(FileExistsError):
             reserve(candidate)
-            break
-    return candidate
+            return candidate
 
 
 def move_into(source: Path, reserved: Path) -> None:

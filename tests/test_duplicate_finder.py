@@ -239,11 +239,13 @@ def test_size_limits(tmp_path: Path, min_size: Optional[str],
 @pytest.mark.parametrize(
     "pattern, matched",
     [("temp/*", ["1", "2"]),
-     ("**/temp/**", ["1", "2"]),
+     ("**/deep/temp/**", ["1", "2"]),
+     ("*/temp/x/deep/*", ["1", "2"]),
      ("1", ["1"]),
      ("*.log", [])])
 def test_patterns(tmp_path: Path, pattern: str, matched: List[str]) -> None:
-    folder = tmp_path / "x"
+    # The path to the scanned folder itself must not count
+    folder = tmp_path / "temp" / "x"
     (folder / "deep" / "temp" / "sub").mkdir(parents=True)
     create_file(folder / "deep" / "temp" / "1", b"")
     create_file(folder / "deep" / "temp" / "sub" / "2", b"")

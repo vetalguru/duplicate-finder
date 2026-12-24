@@ -164,12 +164,11 @@ class DuplicateFinder:
                 if max_size is not None and size > max_size:
                     continue
 
-                path = p.as_posix()
                 if include_patterns and not DuplicateFinder._matches(
-                        path, include_patterns):
+                        p, input_path, include_patterns):
                     continue
                 if exclude_patterns and DuplicateFinder._matches(
-                        path, exclude_patterns):
+                        p, input_path, exclude_patterns):
                     continue
 
                 files[size].append(str(p))
@@ -181,12 +180,15 @@ class DuplicateFinder:
         return files
 
     @staticmethod
-    def _matches(path: str, patterns: list[str]) -> bool:
-        # 'temp/*' and 'notes.txt' match at any depth, not only
-        # as a whole path
+    def _matches(path: Path, root: Path, patterns: list[str]) -> bool:
+        # A pattern can match the full path. Besides, 'temp/*' and
+        # 'notes.txt' match at any depth of the scanned folder, but not
+        # in the path to the folder itself.
+        full = path.as_posix()
+        inner = f"/{path.relative_to(root).as_posix()}"
         return any(
-            fnmatch.fnmatch(path, pattern)
-            or fnmatch.fnmatch(path, f"*/{pattern}")
+            fnmatch.fnmatch(full, pattern)
+            or fnmatch.fnmatch(inner, f"*/{pattern}")
             for pattern in patterns
         )
 
@@ -247,9 +249,8 @@ class DuplicateFinder:
                       flush=True)
                 try:
                     path, file_hash = future.result()
-                    if file_hash:
-                        with lock:
-                            files_by_hash[file_hash].append(path)
+                    with lock:
+                        files_by_hash[file_hash].append(path)
                 except Exception as e:
                     print(f"\nERROR: Failed to hash"
                           f" {future_to_path[future]}: {e}")

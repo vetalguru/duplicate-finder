@@ -3,7 +3,6 @@
 # See LICENSE file in the project root for full license text.
 
 import json
-import os
 from pathlib import Path
 
 import pytest
@@ -50,7 +49,8 @@ def test_two_journals_in_one_second(root: Path) -> None:
 
 def test_undecodable_name_survives(root: Path) -> None:
     journal = MoveJournal(root.parent / "store", root)
-    name = os.fsdecode(b"caf\xe9")
+    # What Python makes of the byte 0xE9 in a file name on Linux
+    name = "caf\udce9"
     journal.add(MoveRecord(name, name, name, 1))
     assert read_journal(journal.path)[1][0].source == name
 
